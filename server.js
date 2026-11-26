@@ -1,14 +1,44 @@
+try {
+  require('dotenv').config();
+} catch (err) {
+  if (err.code !== 'MODULE_NOT_FOUND') {
+    console.warn('Failed to load .env file:', err.message);
+  }
+}
+
 const express = require('express');
 const sqlite3 = require('sqlite3').verbose();
 const cors = require('cors');
 const path = require('path');
+const { createClient } = require('@supabase/supabase-js');
 
 const app = express();
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
+
+const SUPABASE_URL = process.env.SUPABASE_URL || 'https://vhriezvlybptfadcbivw.supabase.co';
+const SUPABASE_KEY =
+  process.env.SUPABASE_ANON_KEY ||
+  process.env.SUPABASE_PUBLISHABLE_KEY ||
+  'sb_publishable_A-kPmRISnMjnclIR2Dq_fA_j-i3eS00';
+
+if (!SUPABASE_URL || !SUPABASE_KEY) {
+  console.warn('Supabase configuration missing. Set SUPABASE_URL and SUPABASE_ANON_KEY in .env for login to work.');
+}
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
+  auth: {
+    persistSession: false,
+    autoRefreshToken: false
+  }
+});
 
 app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
+
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'Micro6.html'));
+});
 
 const db = new sqlite3.Database('./collabsphere.db', (err) => {
   if (err) console.error('Database error:', err.message);
@@ -58,55 +88,239 @@ db.serialize(() => {
   `);
 });
 
+function parseJsonArray(value) {
+  try {
+    const parsed = JSON.parse(value || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function formatUserProfile(row, overrides = {}) {
+  const role = overrides.role || row.role || 'student';
+  return {
+    id: row.id,
+    role,
+    name: overrides.name || row.name || '',
+    email: row.email,
+    branch: row.branch || (role === 'faculty' ? 'Computer Science' : 'Select'),
+    designation: row.designation || 'Assistant Professor',
+    bio: row.bio || '',
+    domains: parseJsonArray(row.domains),
+    skills: parseJsonArray(row.skills)
+  };
+}
+
+function dbGet(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.get(sql, params, (err, row) => {
+      if (err) reject(err);
+      else resolve(row);
+    });
+  });
+}
+
+function dbRun(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    db.run(sql, params, function (err) {
+      if (err) reject(err);
+      else resolve(this);
+    });
+  });
+}
+
+async function ensureLocalUserProfile({ email, name, role, password = '', storePassword = false }) {
+  let row = await dbGet(`SELECT * FROM users WHERE email = ?`, [email]);
+
+  if (!row) {
+    const safeRole = role || 'student';
+    const safeName = name || email.split('@')[0];
+    const defaultBranch = safeRole === 'faculty' ? 'Computer Science' : 'Select';
+    const result = await dbRun(
+      `INSERT INTO users (role, name, email, password, branch, designation, bio, domains, skills)
+       VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]')`,
+      [safeRole, safeName, email, storePassword ? password : '', defaultBranch, 'Assistant Professor', '']
+    );
+    row = await dbGet(`SELECT * FROM users WHERE id = ?`, [result.lastID]);
+  } else {
+    const updates = [];
+    const params = [];
+    if (name && name !== row.name) {
+      updates.push('name = ?');
+      params.push(name);
+    }
+    if (role && role !== row.role) {
+      updates.push('role = ?');
+      params.push(role);
+    }
+    if (storePassword && password && !row.password) {
+      updates.push('password = ?');
+      params.push(password);
+    }
+    if (updates.length) {
+      params.push(email);
+      await dbRun(`UPDATE users SET ${updates.join(', ')} WHERE email = ?`, params);
+      row = await dbGet(`SELECT * FROM users WHERE email = ?`, [email]);
+    }
+  }
+
+  return row;
+}
+
+function isSupabaseRateLimitError(error) {
+  const msg = String(error?.message || '').toLowerCase();
+  const code = String(error?.code || error?.status || '').toLowerCase();
+  return msg.includes('rate limit') || msg.includes('too many requests') || code === '429';
+}
+
+async function createLocalFallbackProfile({ normalizedEmail, normalizedRole, name, password }) {
+  const existing = await dbGet(`SELECT * FROM users WHERE email = ?`, [normalizedEmail]);
+  if (existing) {
+    return { error: 'Email already registered.' };
+  }
+  const profileRow = await ensureLocalUserProfile({
+    email: normalizedEmail,
+    name,
+    role: normalizedRole,
+    password,
+    storePassword: true
+  });
+  return { profileRow };
+}
+
 // ================= AUTH ROUTES =================
 
-app.post('/api/register', (req, res) => {
-  const { role, name, email, password } = req.body;
-  if (!name || !email || !password) {
-    return res.status(400).json({ error: 'All fields are required.' });
-  }
-
-  if (role === 'faculty' && !/(\.edu|\.ac\.in|college)/i.test(email)) {
-    return res.status(400).json({ error: 'Faculty must register with a valid college email (.edu or .ac.in).' });
-  }
-
-  const sql = `INSERT INTO users (role, name, email, password, domains, skills) VALUES (?, ?, ?, ?, '[]', '[]')`;
-  db.run(sql, [role || 'student', name, email, password], function (err) {
-    if (err) {
-      return res.status(400).json({ error: 'Email already registered.' });
+app.post('/api/register', async (req, res) => {
+  try {
+    const { role, name, email, password } = req.body;
+    if (!name || !email || !password) {
+      return res.status(400).json({ error: 'All fields are required.' });
     }
-    res.json({
-      id: this.lastID,
-      role: role || 'student',
-      name,
-      email,
-      branch: 'Computer Science',
-      designation: 'Assistant Professor',
-      bio: '',
-      domains: [],
-      skills: []
+
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const normalizedRole = role || 'student';
+
+    if (normalizedRole === 'faculty' && !/(\.edu|\.ac\.in|college)/i.test(normalizedEmail)) {
+      return res.status(400).json({ error: 'Faculty must register with a valid college email (.edu or .ac.in).' });
+    }
+
+    const { data, error } = await supabase.auth.signUp({
+      email: normalizedEmail,
+      password,
+      options: {
+        data: { name, role: normalizedRole }
+      }
     });
-  });
+
+    if (error) {
+      if (isSupabaseRateLimitError(error)) {
+        const fallback = await createLocalFallbackProfile({
+          normalizedEmail,
+          normalizedRole,
+          name,
+          password
+        });
+        if (fallback.error) {
+          return res.status(400).json({ error: fallback.error });
+        }
+        const response = formatUserProfile(fallback.profileRow, { name, role: normalizedRole });
+        response.authMessage = 'Supabase email rate limit reached; account created locally so you can continue. You can sign in with this email and password now.';
+        return res.json(response);
+      }
+      return res.status(400).json({ error: error.message || 'Registration failed.' });
+    }
+
+    const profileRow = await ensureLocalUserProfile({
+      email: normalizedEmail,
+      name,
+      role: normalizedRole
+    });
+
+    const response = formatUserProfile(profileRow, { name, role: normalizedRole });
+
+    if (data?.user && !data.session) {
+      response.authMessage = 'Registration successful. Please confirm your email before signing in if email confirmation is enabled in Supabase.';
+    }
+
+    return res.json(response);
+  } catch (err) {
+    console.error('Register error:', err);
+    if (isSupabaseRateLimitError(err)) {
+      try {
+        const { role, name, email, password } = req.body || {};
+        const normalizedEmail = String(email || '').trim().toLowerCase();
+        const normalizedRole = role || 'student';
+        if (normalizedEmail && password && name) {
+          const fallback = await createLocalFallbackProfile({
+            normalizedEmail,
+            normalizedRole,
+            name,
+            password
+          });
+          if (!fallback.error) {
+            const response = formatUserProfile(fallback.profileRow, { name, role: normalizedRole });
+            response.authMessage = 'Supabase email rate limit reached; account created locally so you can continue. You can sign in with this email and password now.';
+            return res.json(response);
+          }
+        }
+      } catch (_) {
+        // fall through to generic error
+      }
+    }
+    return res.status(500).json({ error: err.message || 'Registration failed.' });
+  }
 });
 
-app.post('/api/login', (req, res) => {
-  const { email, password } = req.body;
-  db.get(`SELECT * FROM users WHERE email = ? AND password = ?`, [email, password], (err, user) => {
-    if (err || !user) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
+app.post('/api/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required.' });
     }
-    res.json({
-      id: user.id,
-      role: user.role || 'student',
-      name: user.name,
-      email: user.email,
-      branch: user.branch || 'Computer Science',
-      designation: user.designation || 'Assistant Professor',
-      bio: user.bio || '',
-      domains: JSON.parse(user.domains || '[]'),
-      skills: JSON.parse(user.skills || '[]')
+
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: normalizedEmail,
+      password
     });
-  });
+
+    if (!error && data?.user) {
+      const metadata = data.user.user_metadata || {};
+      const profileRow = await ensureLocalUserProfile({
+        email: normalizedEmail,
+        name: metadata.name,
+        role: metadata.role
+      });
+
+      return res.json(formatUserProfile(profileRow, {
+        name: metadata.name || profileRow.name,
+        role: metadata.role || profileRow.role
+      }));
+    }
+
+    const localUser = await dbGet(`SELECT * FROM users WHERE email = ?`, [normalizedEmail]);
+    if (localUser && localUser.password && localUser.password === password) {
+      return res.json(formatUserProfile(localUser));
+    }
+
+    return res.status(401).json({ error: error?.message || 'Invalid email or password.' });
+  } catch (err) {
+    console.error('Login error:', err);
+    try {
+      const { email, password } = req.body || {};
+      const normalizedEmail = String(email || '').trim().toLowerCase();
+      if (normalizedEmail && password) {
+        const localUser = await dbGet(`SELECT * FROM users WHERE email = ?`, [normalizedEmail]);
+        if (localUser && localUser.password && localUser.password === password) {
+          return res.json(formatUserProfile(localUser));
+        }
+      }
+    } catch (_) {
+      // fall through to generic error
+    }
+    return res.status(500).json({ error: err.message || 'Login failed.' });
+  }
 });
 
 // ================= PROFILE ROUTES =================
